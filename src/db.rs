@@ -3,8 +3,8 @@ use sqlx::{AnyConnection, Row};
 
 use crate::constants::SCHEMA;
 use crate::types::{
-    AuthError, CredentialWrite, Db, Meta, RefreshWrite, Result, RotatedRefresh, StoredCredential,
-    StoredRefresh, User,
+    AuthError, ChallengeKey, ChallengeWrite, CredentialWrite, Db, Meta, RefreshWrite, Result,
+    RotatedRefresh, StoredChallenge, StoredCredential, StoredRefresh, User,
 };
 
 impl Db {
@@ -221,6 +221,147 @@ pub(crate) async fn revoke_user_tokens(conn: &mut AnyConnection, user_id: &str) 
         .execute(conn)
         .await?;
     Ok(())
+}
+
+pub(crate) async fn replace_secret(
+    conn: &mut AnyConnection,
+    provider: &str,
+    identifier: &str,
+    secret: &str,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE authgate_credentials
+         SET secret = $3, updated_at = $4, failed_attempts = 0, locked_until = NULL
+         WHERE provider = $1 AND identifier = $2",
+    )
+    .bind(provider)
+    .bind(identifier)
+    .bind(secret)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn upsert_challenge(
+    conn: &mut AnyConnection,
+    challenge: &ChallengeWrite<'_>,
+) -> Result<bool> {
+    let result = sqlx::query(
+        "INSERT INTO authgate_challenges
+            (purpose, provider, identifier, user_id, code_hash, created_at, expires_at, attempts)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0)
+         ON CONFLICT (purpose, provider, identifier) DO UPDATE SET
+            user_id = excluded.user_id,
+            code_hash = excluded.code_hash,
+            created_at = excluded.created_at,
+            expires_at = excluded.expires_at,
+            attempts = 0
+         WHERE authgate_challenges.created_at <= $8",
+    )
+    .bind(challenge.key.purpose)
+    .bind(challenge.key.provider)
+    .bind(challenge.key.identifier)
+    .bind(challenge.user_id)
+    .bind(challenge.code_hash)
+    .bind(challenge.created_at)
+    .bind(challenge.expires_at)
+    .bind(challenge.reissue_cutoff)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub(crate) async fn find_challenge(
+    conn: &mut AnyConnection,
+    key: &ChallengeKey<'_>,
+) -> Result<Option<StoredChallenge>> {
+    let row = sqlx::query(
+        "SELECT user_id, code_hash, expires_at FROM authgate_challenges
+         WHERE purpose = $1 AND provider = $2 AND identifier = $3",
+    )
+    .bind(key.purpose)
+    .bind(key.provider)
+    .bind(key.identifier)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|r| {
+        Ok(StoredChallenge {
+            user_id: r.try_get("user_id")?,
+            code_hash: r.try_get("code_hash")?,
+            expires_at: r.try_get("expires_at")?,
+        })
+    })
+    .transpose()
+}
+
+pub(crate) async fn record_failed_challenge(
+    conn: &mut AnyConnection,
+    key: &ChallengeKey<'_>,
+) -> Result<i64> {
+    let row = sqlx::query(
+        "UPDATE authgate_challenges SET attempts = attempts + 1
+         WHERE purpose = $1 AND provider = $2 AND identifier = $3
+         RETURNING attempts",
+    )
+    .bind(key.purpose)
+    .bind(key.provider)
+    .bind(key.identifier)
+    .fetch_one(conn)
+    .await?;
+    Ok(row.try_get("attempts")?)
+}
+
+pub(crate) async fn delete_challenge(
+    conn: &mut AnyConnection,
+    key: &ChallengeKey<'_>,
+) -> Result<()> {
+    sqlx::query(
+        "DELETE FROM authgate_challenges
+         WHERE purpose = $1 AND provider = $2 AND identifier = $3",
+    )
+    .bind(key.purpose)
+    .bind(key.provider)
+    .bind(key.identifier)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn mark_verified(
+    conn: &mut AnyConnection,
+    provider: &str,
+    identifier: &str,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO authgate_verified_identifiers (provider, identifier, verified_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (provider, identifier) DO UPDATE SET verified_at = excluded.verified_at",
+    )
+    .bind(provider)
+    .bind(identifier)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn is_verified(
+    conn: &mut AnyConnection,
+    provider: &str,
+    identifier: &str,
+) -> Result<bool> {
+    let row = sqlx::query(
+        "SELECT verified_at FROM authgate_verified_identifiers
+         WHERE provider = $1 AND identifier = $2",
+    )
+    .bind(provider)
+    .bind(identifier)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.is_some())
 }
 
 fn user_from_row(r: &AnyRow) -> Result<User> {

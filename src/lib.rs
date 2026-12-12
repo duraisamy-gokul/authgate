@@ -1,3 +1,4 @@
+mod challenge;
 mod constants;
 mod db;
 mod jwt;

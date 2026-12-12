@@ -18,6 +18,10 @@ pub enum AuthError {
     TokenExpired,
     #[error("refresh token was already used")]
     TokenReused,
+    #[error("verification code is invalid")]
+    InvalidCode,
+    #[error("verification code has expired")]
+    CodeExpired,
     #[error("secret does not meet the policy")]
     WeakSecret,
     #[error("key material is invalid")]

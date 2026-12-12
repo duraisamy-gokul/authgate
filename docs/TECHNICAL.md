@@ -52,10 +52,12 @@ hangs off an `AuthService` value the consuming app constructs and owns.
 src/
   lib.rs          module list + re-exports, nothing else
   constants/      every constant, grouped by area
+    challenge.rs  code length, default challenge TTL / attempts / cooldown, purpose names
     password.rs   PASSWORD_KIND, DEFAULT_MIN_PASSWORD_LENGTH, TIMING_EQUALIZER_INPUT
     token.rs      EDDSA, JWT_TYP, ACCESS_TYP, CLOCK_SKEW_SECS, default TTLs, DEV_KID, REFRESH_TOKEN_BYTES
     schema.rs     SCHEMA (DDL)
   types/          core data types, one file each (keygate layout)
+    challenge.rs  ChallengePurpose, IssuedChallenge
     claims.rs     AccessClaims, TokenPair
     config.rs     Config
     db.rs         Db + crate-internal row structs
@@ -75,6 +77,7 @@ src/
   keys.rs         keypair generation, hex decode
   jwt.rs          access-token encode / decode
   refresh.rs      refresh-token generation and SHA-256 hashing
+  challenge.rs    one-time codes: issue, verify identifier, reset secret
   db.rs           schema bootstrap + all queries
   service.rs      AuthService impl — orchestrates everything above
 tests/
@@ -83,6 +86,7 @@ tests/
   service.rs      register, login, credentials, users, config, builders, custom providers
   tokens.rs       token format, tampering, expiry, alg checks, KeySet
   refresh.rs      rotation, reuse detection, logout, logout_all
+  challenge.rs    verify-identifier and reset-secret codes (M3)
   rbac.rs         roles, grants, checks, claims (M2)
   otp.rs          second provider (M3)
   lockout.rs      failed-attempt lockout (M4)
@@ -241,25 +245,40 @@ CREATE INDEX IF NOT EXISTS authgate_refresh_tokens_family_idx
     ON authgate_refresh_tokens (family_id);
 
 CREATE TABLE IF NOT EXISTS authgate_challenges (
-    id          TEXT   PRIMARY KEY,
+    purpose     TEXT   NOT NULL,
     provider    TEXT   NOT NULL,
     identifier  TEXT   NOT NULL,
-    secret      TEXT   NOT NULL,
+    user_id     TEXT   NOT NULL REFERENCES authgate_users(id) ON DELETE CASCADE,
+    code_hash   TEXT   NOT NULL,
     created_at  BIGINT NOT NULL,
     expires_at  BIGINT NOT NULL,
     attempts    BIGINT NOT NULL DEFAULT 0,
-    consumed    BIGINT NOT NULL DEFAULT 0
+    PRIMARY KEY (purpose, provider, identifier)
 );
-CREATE INDEX IF NOT EXISTS authgate_challenges_lookup_idx
-    ON authgate_challenges (provider, identifier);
+CREATE INDEX IF NOT EXISTS authgate_challenges_user_idx
+    ON authgate_challenges (user_id);
+
+CREATE TABLE IF NOT EXISTS authgate_verified_identifiers (
+    provider     TEXT   NOT NULL,
+    identifier   TEXT   NOT NULL,
+    verified_at  BIGINT NOT NULL,
+    PRIMARY KEY (provider, identifier),
+    FOREIGN KEY (provider, identifier)
+        REFERENCES authgate_credentials (provider, identifier) ON DELETE CASCADE
+);
 ```
 
-`authgate_challenges` holds pending one-time codes for two-step providers (OTP, magic
-link): the app calls `begin_challenge`, authgate stores the *hashed* code here with an
-expiry and attempt counter, the app delivers the raw code, and the user submits it to
-`login`. Password login never touches it. It differs from `authgate_credentials` because a
-challenge is short-lived, single-use and can exist before the user does (first-time OTP
-sign-up). It is created in **M3** together with `OtpProvider`; M0–M2 do not create it.
+`authgate_challenges` holds pending one-time codes (§7.7): the app calls `begin_challenge`,
+authgate stores the *hashed* code here with an expiry and attempt counter, the app delivers
+the raw code (email, SMS, …), and the user submits it back. There is at most **one live
+challenge per (purpose, provider, identifier)**; issuing a new one replaces the old one.
+Password login never touches it. `purpose` keeps codes for different jobs apart: a
+verify-email code can never reset a password.
+
+`authgate_verified_identifiers` records that the user proved they control an identifier
+(for example, they received the code at that email address). It is a separate table, not a
+column on `authgate_credentials`, so existing databases pick it up through `IF NOT EXISTS`
+without a migration. Deleting the credential deletes its verification.
 
 ### 4.4 Entity relationships
 
@@ -268,7 +287,8 @@ authgate_users 1 ──── * authgate_credentials        (one user, many logi
 authgate_users 1 ──── * authgate_refresh_tokens
 authgate_users * ──── * authgate_roles              via authgate_user_roles
 authgate_roles * ──── * authgate_permissions        via authgate_role_permissions
-authgate_challenges   (keyed by provider + identifier, not by user)
+authgate_users 1 ──── * authgate_challenges         (keyed by purpose + provider + identifier)
+authgate_credentials 1 ── 0..1 authgate_verified_identifiers
 ```
 
 ### 4.5 Column notes
@@ -283,6 +303,9 @@ authgate_challenges   (keyed by provider + identifier, not by user)
 | `refresh_tokens.family_id` | Shared by every token in a rotation chain, so a reused token can revoke the whole chain. |
 | `refresh_tokens.replaced_by` | Hash of the token that superseded this one; non-null means "already rotated". |
 | `users.meta` | Free-form JSON object for the app. authgate never interprets it. |
+| `challenges.purpose` | `ChallengePurpose::as_str()` — `"verify_identifier"` or `"reset_secret"`. |
+| `challenges.code_hash` | Hex SHA-256 over purpose, provider, identifier and code (NUL-separated), so a hash is only valid for its own purpose and identifier. The raw code is never stored. |
+| `challenges.attempts` | Wrong codes submitted so far. At the cap the challenge is deleted. |
 
 ### 4.6 Query rules
 
@@ -365,7 +388,7 @@ Returns `AccessClaims` on success. If the app sets an issuer with `with_issuer`,
 |---|---|---|
 | Access | 15 minutes | `with_access_ttl_secs` |
 | Refresh | 30 days | `with_refresh_ttl_secs` |
-| OTP challenge | 5 minutes | `with_challenge_ttl_secs` |
+| Verification / reset code | 10 minutes | `with_challenge_ttl_secs` |
 
 ### 5.5 Pluggable signing algorithms
 
@@ -573,20 +596,53 @@ Per credential row, `LockoutPolicy { max_attempts: 5, lock_secs: 900 }` by defau
 - A successful login resets both.
 - Per-IP rate limiting is the app's job (authgate has no notion of IP).
 
-### 7.7 Challenge flow (M3)
+### 7.7 Challenge flow: verify identifier and reset secret (M3)
+
+One-time codes prove that a user controls an identifier (usually an email address). They
+back two jobs today, picked with `ChallengePurpose`:
+
+| Purpose | App calls | Effect of a correct code |
+|---|---|---|
+| `VerifyIdentifier` | `verify_identifier(kind, identifier, code, now)` | Marks the identifier verified |
+| `ResetSecret` | `reset_secret(kind, identifier, code, new_secret, now)` | Replaces the secret, marks the identifier verified, revokes every refresh token of the user |
 
 ```
-begin_challenge(kind, identifier) -> String           (the raw code; app delivers it)
-  provider must support_challenge
-  code = provider.generate_challenge()
-  INSERT authgate_challenges (id, kind, identifier, make_secret(code), now, now+ttl)
-  return code
+begin_challenge(purpose, kind, identifier, now) -> Option<IssuedChallenge>
+  provider   = providers[kind]                       else UnknownProvider
+  identifier = normalize
+  no credential, or user disabled                    → None
+  purpose = VerifyIdentifier and already verified    → None
+  code = 6 random digits from OsRng
+  UPSERT authgate_challenges (purpose, kind, identifier, user_id, sha256(…code), now, now+ttl)
+    only replaces an existing row if it is older than the cooldown   else → None
+  return IssuedChallenge { user_id, identifier, code, expires_at }
 
-login(kind="otp", identifier, code)
-  latest unconsumed, unexpired challenge for (kind, identifier)
-  attempts += 1; if attempts > 5 → consume + InvalidCredentials
-  verify → consume (consumed=1) → find/create user via authgate_credentials → token pair
+verify_identifier / reset_secret(…, code, now)
+  reset_secret only: make_secret(new_secret) first   → WeakSecret leaves the code usable
+  tx:
+    row = challenge for (purpose, kind, identifier)  none → InvalidCode
+    row.expires_at <= now                            → delete, CodeExpired
+    hash mismatch (constant-time)                    → attempts += 1, delete at cap, InvalidCode
+    delete row (single use), then apply the effect above
+  commit (failed attempts are committed too)
 ```
+
+`begin_challenge` returns `None` instead of an error for unknown, disabled, already-verified
+and cooling-down identifiers. The app should answer the client the same way in every case
+("if that address has an account, we sent a code"), so the endpoint can't be used to find
+out which emails are registered.
+
+**Delivery is the app's job.** authgate never sends email or SMS; the app takes
+`IssuedChallenge.code` and delivers it through its own provider. `IssuedChallenge`'s
+`Debug` output redacts the code so it does not end up in logs by accident.
+
+Defaults: 10-minute expiry, 5 wrong attempts per code, 60-second cooldown before a new code
+can replace a live one. Overridable with `with_challenge_ttl_secs`,
+`with_challenge_max_attempts` and `with_challenge_cooldown_secs`. With these defaults an
+attacker gets at most 5 guesses a minute against a 1-in-a-million code; apps should still
+add per-IP rate limits.
+
+Passwordless OTP login (`OtpProvider`) will reuse this table with a new purpose.
 
 ---
 
@@ -625,6 +681,8 @@ pub enum AuthError {
     IdentifierTaken,
     UnknownProvider(String),
     ChallengeNotSupported,
+    InvalidCode,
+    CodeExpired,
     InvalidToken,
     TokenExpired,
     TokenReused,
@@ -680,6 +738,8 @@ impl AuthService {
     pub fn with_access_ttl_secs(self, secs: i64) -> Self;
     pub fn with_refresh_ttl_secs(self, secs: i64) -> Self;
     pub fn with_challenge_ttl_secs(self, secs: i64) -> Self;
+    pub fn with_challenge_max_attempts(self, attempts: i64) -> Self;
+    pub fn with_challenge_cooldown_secs(self, secs: i64) -> Self;
     pub fn with_issuer(self, issuer: impl Into<String>) -> Self;
     pub fn with_lockout(self, policy: LockoutPolicy) -> Self;
     pub fn with_signer(self, signer: Box<dyn TokenSigner>) -> Self;
@@ -781,7 +841,7 @@ Minimum cases per milestone:
 | M0 | register → login → verify; wrong password rejected; unknown user same error; duplicate identifier rejected; tampered header / claims / signature rejected; expired token rejected; `alg: none` and `HS256` headers rejected; wrong verifying key rejected; `connect` fails fast on a malformed signing key; `connect_dev` issues tokens that verify with `verifying_key()`; `with_*` builders take effect |
 | M1 | refresh returns new pair and old refresh stops working; reusing a rotated token revokes the family; expired refresh rejected; logout revokes; logout idempotent |
 | M2 | roles and perms appear in claims; union across roles; `has_permission` live check; grant to missing role errors; unassign removes from next token |
-| M3 | OTP challenge → login; expired code rejected; code single-use; attempt cap |
+| M3 | verify and reset codes: correct code works; wrong code rejected; expired code rejected; code single-use; attempt cap; cooldown; purposes kept apart; reset revokes sessions; `Debug` redacts the code. Later: OTP challenge → login |
 | M4 | lockout after N failures; lockout clears after window; success resets counter |
 
 Commands:
@@ -871,8 +931,34 @@ if !claims.has_permission("documents:write") {
 }
 ```
 
+**Email verification and password reset** (the app delivers the code):
+
+```rust
+use authgate::ChallengePurpose;
+
+if let Some(challenge) = auth
+    .begin_challenge(ChallengePurpose::VerifyIdentifier, "password", email, now)
+    .await?
+{
+    mailer.send_code(&challenge.identifier, &challenge.code).await?;
+}
+auth.verify_identifier("password", email, &code_from_user, now).await?;
+let verified = auth.is_verified("password", email).await?;
+
+if let Some(challenge) = auth
+    .begin_challenge(ChallengePurpose::ResetSecret, "password", email, now)
+    .await?
+{
+    mailer.send_code(&challenge.identifier, &challenge.code).await?;
+}
+auth.reset_secret("password", email, &code_from_user, &new_password, now).await?;
+```
+
+Whether an unverified user may log in is the app's decision; call `is_verified` where it
+matters.
+
 The app is responsible for: HTTP routes, cookie/header transport, CORS, per-IP rate limits,
-delivering OTP codes, and loading and storing the signing key securely.
+delivering verification and OTP codes, and loading and storing the signing key securely.
 
 For local development: `AuthService::connect_dev("sqlite::memory:")` and read the key back
 with `auth.verifying_key()`.
