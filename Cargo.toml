@@ -1,0 +1,38 @@
+[package]
+name = "authgate"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+authors = ["Gokul Duraisamy"]
+description = "Pluggable authentication and role-based access control (RBAC) with Ed25519-signed tokens"
+license = "MIT"
+repository = "https://github.com/duraisamy-gokul/authgate"
+readme = "README.md"
+keywords = ["authentication", "authorization", "rbac", "jwt", "login"]
+categories = ["authentication"]
+exclude = [".github/", "target/"]
+
+[lib]
+name = "authgate"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "any", "postgres", "sqlite"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
