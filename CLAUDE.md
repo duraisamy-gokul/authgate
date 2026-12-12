@@ -42,6 +42,10 @@ names, no business logic. See [docs/PLAN.md](docs/PLAN.md) for the design.
   stays linear.
 - **Keep git clean. The whole workflow is: branch from `release` → rebase onto `release` →
   Rebase and merge to `release`. Nothing else.** No stray branches, no extra git commands.
+- **One branch, one PR, one commit.** Squash your work so each PR merges to `release` as a
+  single commit — never more than one commit per branch.
+- **One PR, one scope.** A branch/PR addresses a single concern — don't bundle unrelated
+  changes together. Separate concerns go in separate PRs.
 
 ## Commit messages
 

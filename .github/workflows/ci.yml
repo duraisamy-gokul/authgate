@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: crate
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.crate.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - if: steps.crate.outputs.present == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.crate.outputs.present == 'true'
+        run: cargo fmt --all -- --check
+      - if: steps.crate.outputs.present == 'true'
+        run: cargo check --all-targets --all-features
+      - if: steps.crate.outputs.present == 'true'
+        run: cargo clippy --all-targets --all-features -- -D warnings
+      - if: steps.crate.outputs.present == 'true'
+        run: cargo build --all-targets --all-features
+      - if: steps.crate.outputs.present == 'true'
+        run: cargo test --all
+
+  release:
+    needs: check
+    if: github.ref == 'refs/heads/release' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: crate
+        run: |
+          if [ -f Cargo.toml ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.crate.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.crate.outputs.present == 'true'
+        id: meta
+        run: |
+          name=$(awk -F '"' '/^name *=/{print $2; exit}' Cargo.toml)
+          version=$(awk -F '"' '/^version *=/{print $2; exit}' Cargo.toml)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - if: steps.crate.outputs.present == 'true'
+        id: exists
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A "ci-release-check" "https://crates.io/api/v1/crates/${{ steps.meta.outputs.name }}/${{ steps.meta.outputs.version }}")
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      - if: steps.crate.outputs.present == 'true' && steps.exists.outputs.code != '200'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - if: steps.crate.outputs.present == 'true' && steps.exists.outputs.code != '200'
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - if: steps.crate.outputs.present == 'true' && steps.exists.outputs.code != '200'
+        run: |
+          git tag "v${{ steps.meta.outputs.version }}"
+          git push origin "v${{ steps.meta.outputs.version }}"
