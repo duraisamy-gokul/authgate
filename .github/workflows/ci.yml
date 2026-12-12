@@ -59,6 +59,16 @@ jobs:
           echo "name=$name" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - if: steps.crate.outputs.present == 'true'
+        name: tag release
+        run: |
+          tag="v${{ steps.meta.outputs.version }}"
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]; then
+            echo "$tag already tagged, skipping"
+          else
+            git tag "$tag"
+            git push origin "$tag"
+          fi
+      - if: steps.crate.outputs.present == 'true'
         id: exists
         run: |
           code=$(curl -s -o /dev/null -w '%{http_code}' -A "ci-release-check" "https://crates.io/api/v1/crates/${{ steps.meta.outputs.name }}/${{ steps.meta.outputs.version }}")
@@ -80,7 +90,3 @@ jobs:
         run: cargo publish
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
-      - if: steps.crate.outputs.present == 'true' && steps.exists.outputs.code != '200'
-        run: |
-          git tag "v${{ steps.meta.outputs.version }}"
-          git push origin "v${{ steps.meta.outputs.version }}"
