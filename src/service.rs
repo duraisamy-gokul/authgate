@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use sqlx::AnyConnection;
 use uuid::Uuid;
 
-use crate::constants::{ACCESS_TYP, DEFAULT_ACCESS_TTL_SECS, DEFAULT_REFRESH_TTL_SECS, DEV_KID};
+use crate::constants::{
+    ACCESS_TYP, DEFAULT_ACCESS_TTL_SECS, DEFAULT_CHALLENGE_COOLDOWN_SECS,
+    DEFAULT_CHALLENGE_MAX_ATTEMPTS, DEFAULT_CHALLENGE_TTL_SECS, DEFAULT_REFRESH_TTL_SECS, DEV_KID,
+};
 use crate::db;
 use crate::provider::{AuthProvider, PasswordProvider};
 use crate::signer::{Ed25519Signer, Ed25519Verifier, KeySet, TokenSigner};
@@ -27,6 +30,9 @@ impl AuthService {
             issuer: None,
             access_ttl_secs: DEFAULT_ACCESS_TTL_SECS,
             refresh_ttl_secs: DEFAULT_REFRESH_TTL_SECS,
+            challenge_ttl_secs: DEFAULT_CHALLENGE_TTL_SECS,
+            challenge_max_attempts: DEFAULT_CHALLENGE_MAX_ATTEMPTS,
+            challenge_cooldown_secs: DEFAULT_CHALLENGE_COOLDOWN_SECS,
         })
     }
 
@@ -64,6 +70,21 @@ impl AuthService {
 
     pub fn with_refresh_ttl_secs(mut self, secs: i64) -> Self {
         self.refresh_ttl_secs = secs;
+        self
+    }
+
+    pub fn with_challenge_ttl_secs(mut self, secs: i64) -> Self {
+        self.challenge_ttl_secs = secs;
+        self
+    }
+
+    pub fn with_challenge_max_attempts(mut self, attempts: i64) -> Self {
+        self.challenge_max_attempts = attempts;
+        self
+    }
+
+    pub fn with_challenge_cooldown_secs(mut self, secs: i64) -> Self {
+        self.challenge_cooldown_secs = secs;
         self
     }
 
@@ -235,7 +256,7 @@ impl AuthService {
         db::revoke_user_tokens(&mut conn, user_id).await
     }
 
-    fn provider(&self, kind: &str) -> Result<&dyn AuthProvider> {
+    pub(crate) fn provider(&self, kind: &str) -> Result<&dyn AuthProvider> {
         self.providers
             .get(kind)
             .map(|p| p.as_ref())

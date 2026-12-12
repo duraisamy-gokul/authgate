@@ -20,8 +20,9 @@ It is the auth counterpart to [keygate](https://github.com/duraisamy-gokul/key-g
 
 ## Status
 
-**In progress.** Password login, Ed25519 access tokens and rotating refresh tokens
-(milestones M0 and M1) are implemented and tested. RBAC, OTP and lockout are next. Design
+**In progress.** Password login, Ed25519 access tokens, rotating refresh tokens (M0, M1)
+and one-time codes for email verification and password reset (first part of M3) are
+implemented and tested. RBAC, OTP login and lockout are next. Design
 is in [docs/PLAN.md](docs/PLAN.md); the build-level spec (schema, token format, flows,
 testing) is in [docs/TECHNICAL.md](docs/TECHNICAL.md). This repo
 currently holds the plan, the rules ([CLAUDE.md](CLAUDE.md)) and a starter `Cargo.toml`.
@@ -44,6 +45,29 @@ let tokens = auth.refresh(&tokens.refresh_token, now).await?;
 
 let claims = AuthService::verify(&tokens.access_token, VERIFYING_KEY, now)?;
 assert_eq!(claims.sub, user.id);
+```
+
+Email verification and password reset use one-time codes. authgate creates and checks
+them; your app delivers them however it likes (email API, SMS, …):
+
+```rust
+use authgate::ChallengePurpose;
+
+if let Some(challenge) = auth
+    .begin_challenge(ChallengePurpose::VerifyIdentifier, "password", "user@example.com", now)
+    .await?
+{
+    send_email(&challenge.identifier, &challenge.code).await?;
+}
+auth.verify_identifier("password", "user@example.com", &code_from_user, now).await?;
+
+if let Some(challenge) = auth
+    .begin_challenge(ChallengePurpose::ResetSecret, "password", "user@example.com", now)
+    .await?
+{
+    send_email(&challenge.identifier, &challenge.code).await?;
+}
+auth.reset_secret("password", "user@example.com", &code_from_user, "new password", now).await?;
 ```
 
 For local development, `AuthService::connect_dev("sqlite::memory:")` generates throwaway

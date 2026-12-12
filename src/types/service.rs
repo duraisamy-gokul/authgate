@@ -12,4 +12,7 @@ pub struct AuthService {
     pub(crate) issuer: Option<String>,
     pub(crate) access_ttl_secs: i64,
     pub(crate) refresh_ttl_secs: i64,
+    pub(crate) challenge_ttl_secs: i64,
+    pub(crate) challenge_max_attempts: i64,
+    pub(crate) challenge_cooldown_secs: i64,
 }

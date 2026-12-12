@@ -157,8 +157,10 @@ Also exported: `AuthProvider` trait, `PasswordProvider`, `Config`, `TokenPair`,
    detection.
 3. **M2 — RBAC.** roles/permissions tables + ops, embed roles/perms in the access token,
    `has_permission`.
-4. **M3 — second provider.** An `OtpProvider` to prove the plug-and-play design, plus the
-   `begin_challenge` hook. (Delivery stays the app's job.)
+4. **M3 — one-time codes and a second provider.** First the `begin_challenge` hook with
+   email verification (`verify_identifier`) and password reset (`reset_secret`) codes,
+   plus `is_verified`. Then an `OtpProvider` for passwordless login on the same challenge
+   table. (Delivery stays the app's job.)
 5. **M4 — hardening.** Lockout/rate-limit, clippy/fmt clean, docs, consider crates.io.
 
 ---
@@ -172,4 +174,5 @@ Also exported: `AuthProvider` trait, `PasswordProvider`, `Config`, `TokenPair`,
 - **Refresh storage:** hash with SHA-256 (fast, fine for high-entropy random tokens) vs
   argon2. Plan: SHA-256, since refresh tokens are long random strings, not human secrets.
 - **Delivery hooks:** should authgate expose a sender trait (so OTP delivery is pluggable
-  too), or stay delivery-agnostic? Plan: delivery-agnostic for v1.
+  too), or stay delivery-agnostic? Decided: delivery-agnostic. `begin_challenge` returns
+  the raw code and the app sends it, so authgate needs no HTTP client or vendor SDK.

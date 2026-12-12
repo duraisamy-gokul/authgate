@@ -1,7 +1,13 @@
+mod challenge;
 mod password;
 mod schema;
 mod token;
 
+pub(crate) use challenge::{
+    CHALLENGE_CODE_DIGITS, CHALLENGE_CODE_SPACE, DEFAULT_CHALLENGE_COOLDOWN_SECS,
+    DEFAULT_CHALLENGE_MAX_ATTEMPTS, DEFAULT_CHALLENGE_TTL_SECS, REDACTED, RESET_SECRET_PURPOSE,
+    VERIFY_IDENTIFIER_PURPOSE,
+};
 pub(crate) use password::{DEFAULT_MIN_PASSWORD_LENGTH, PASSWORD_KIND, TIMING_EQUALIZER_INPUT};
 pub(crate) use schema::SCHEMA;
 pub(crate) use token::{

@@ -31,4 +31,25 @@ pub(crate) const SCHEMA: &[&str] = &[
         ON authgate_refresh_tokens (user_id)",
     "CREATE INDEX IF NOT EXISTS authgate_refresh_tokens_family_idx
         ON authgate_refresh_tokens (family_id)",
+    "CREATE TABLE IF NOT EXISTS authgate_challenges (
+        purpose     TEXT   NOT NULL,
+        provider    TEXT   NOT NULL,
+        identifier  TEXT   NOT NULL,
+        user_id     TEXT   NOT NULL REFERENCES authgate_users(id) ON DELETE CASCADE,
+        code_hash   TEXT   NOT NULL,
+        created_at  BIGINT NOT NULL,
+        expires_at  BIGINT NOT NULL,
+        attempts    BIGINT NOT NULL DEFAULT 0,
+        PRIMARY KEY (purpose, provider, identifier)
+    )",
+    "CREATE INDEX IF NOT EXISTS authgate_challenges_user_idx
+        ON authgate_challenges (user_id)",
+    "CREATE TABLE IF NOT EXISTS authgate_verified_identifiers (
+        provider     TEXT   NOT NULL,
+        identifier   TEXT   NOT NULL,
+        verified_at  BIGINT NOT NULL,
+        PRIMARY KEY (provider, identifier),
+        FOREIGN KEY (provider, identifier)
+            REFERENCES authgate_credentials (provider, identifier) ON DELETE CASCADE
+    )",
 ];
